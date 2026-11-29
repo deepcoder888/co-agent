@@ -1,3 +1,4 @@
+import { clarificationText } from '../rooms/clarify.mjs';
 // v0.40 rooms: a follow-up (追问) to a finished 圆桌讨论 or 会诊 is an in-app Codex chat with the people who took
 // part; their first prompt carries the moderator's synthesis as background. The server builds that background from
 // its own record, so the page only names the room and the record.
@@ -20,6 +21,7 @@ export function seminarContext(record) {
     context: lines([
       '【背景：CO-AGENT 圆桌讨论】',
       `问题：${record.input}`,
+      clarificationText(record),
       `参加者：${names.join('、')}`,
       ...(r.unique?.length ? ['各书独有：', ...r.unique.map(u => `- ${u.agent}：${u.insight}`)] : []),
       `共同答案：${r.commonAnswer.summary}`,
@@ -41,6 +43,7 @@ export function consultContext(record) {
     context: lines([
       '【背景：CO-AGENT 会诊】',
       `处境：${r.situation.summary}`,
+      clarificationText(record),
       `要做的决定：${r.situation.decision}`,
       '选项：', ...r.options.map(o => `${o.id}. ${o.text}`),
       `视角：${r.lenses.map(l => `${l.lens}·${l.agent}`).join('、')}`,

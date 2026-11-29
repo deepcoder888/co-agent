@@ -49,7 +49,7 @@ test('v011 automatic submit validates 1–2000 characters, is single-flight, and
   const gate=deferred(),posts=[];const {model}=await controller(t,async(url,body)=>{if(body){posts.push({url,body});return gate.promise;}return url.includes('?')?listing([record('new',{status:'queued',result:null})],{seminarId:'new'}):record('new',{status:'queued',result:null});});
   for(const text of ['', '   ', '中'.repeat(2001),null])assert.equal(await model.startSeminar(text),false);
   const pending=model.startSeminar('一个问题');assert.equal(model.snapshot().busy,true);assert.equal(await model.startSeminar('重复'),false);
-  gate.resolve({seminarId:'new'});assert.equal(await pending,true);assert.deepEqual(posts,[{url:'/api/seminars',body:{input:'一个问题'}}]);assert.equal(model.snapshot().selected.seminarId,'new');
+  gate.resolve({seminarId:'new'});assert.equal(await pending,true);assert.deepEqual(posts,[{url:'/api/seminars',body:{input:'一个问题',clarifications:[]}}]);assert.equal(model.snapshot().selected.seminarId,'new');
   // v0.48: another 圆桌 may start while this one runs (up to three).
   assert.equal(await model.startSeminar('正在运行时'),true);assert.equal(posts.length,2);
 });
@@ -60,7 +60,7 @@ test('v011 409 adopts running evidence without retry; failed reads retain a usef
 });
 test('v011 old detail failures during polling cannot overwrite a newer successful selection',async t=>{
   const old=deferred();const {model}=await controller(t,async url=>url.includes('?')?listing():url.endsWith('s1')?old.promise:record('s2'));
-  const pending=model.refresh();await Promise.resolve();await model.selectSeminar('s2');old.reject(new Error('旧记录失败'));await pending;
+  const pending=model.refresh();await new Promise(resolve=>setImmediate(resolve));await model.selectSeminar('s2');old.reject(new Error('旧记录失败'));await pending;
   assert.equal(model.snapshot().selected.seminarId,'s2');assert.equal(model.snapshot().error,'');
 });
 test('v011 disposal during confirmation or POST suppresses further prompts, writes, callbacks and timers',async t=>{
@@ -88,7 +88,7 @@ test('v011 explicit rerun freezes ids and confirmation flags, cancellation and c
   const gate=deferred(),posts=[],prompts=[];const {model}=await controller(t,async(url,body)=>{if(body){posts.push(body);return{seminarId:'new'};}return url.includes('?')?listing([record('new')]):record(url.split('/').at(-1));},
     {getRegistry:()=>current,confirm:text=>{prompts.push(text);return gate.promise;}});
   await model.selectSeminar('s1');const ids=['b0','b1','b2'],pending=model.rerunSeminar('s1',ids);ids[2]='role';gate.resolve(true);assert.equal(await pending,true);
-  assert.deepEqual(posts[0],{input:record().input,agentIds:['b0','b1','b2'],parentId:'s1',writableConfirmed:true,sourcesConfirmed:true});assert.equal(prompts.length,2);
+  assert.deepEqual(posts[0],{input:record().input,clarifications:[],agentIds:['b0','b1','b2'],parentId:'s1',writableConfirmed:true,sourcesConfirmed:true});assert.equal(prompts.length,2);
   const {model:cancel}=await controller(t,async(url,body)=>{assert.equal(body,undefined);return record();},{getRegistry:()=>current,confirm:async()=>false});assert.equal(await cancel.rerunSeminar('s1',['b0','b1','b2']),false);
   const {model:changed}=await controller(t,async(url,body)=>{assert.equal(body,undefined);return record();},{getRegistry:()=>current,confirm:async()=>{current.agents[2].description+='改变';return true;}});
   assert.equal(await changed.rerunSeminar('s1',['b0','b1','b2']),false);assert.match(changed.snapshot().error,/变化/);
@@ -142,7 +142,7 @@ for(const ui of Object.keys(layouts))test(`v040 ${ui}: 圆桌 opens as a chat-pa
   await h.doc.getElementById('room-seminars-continue').fire('click');assert.equal(h.doc.getElementById('builder-input').value,record().input);assert.deepEqual(h.app.snapshot().state.jointSelectedIds,['b0','b1','b2']);assert.equal(h.requests.filter(r=>r.url==='/api/joint').length,0);await h.doc.getElementById('builder-close').fire('click');
   await h.doc.getElementById('room-seminars-new').fire('click');const input=h.doc.getElementById('room-seminars-question');assert.equal(input.closest('[hidden]'),undefined);
   input.value='未提交草稿';await input.fire('input');await h.app.actions.refreshRunning();assert.equal(input.value,'未提交草稿');assert.ok(input.isConnected);
-  await h.doc.getElementById('room-seminars-start').fire('click');const post=h.requests.find(r=>r.url==='/api/seminars'&&r.body);assert.deepEqual(post.body,{input:'未提交草稿'});assert.equal(post.opts.headers['X-Co-Agent-Token'],'synthetic-token');assert.equal(post.opts.method,'POST');assert.match(main.textContent,/排队中/);
+  await h.doc.getElementById('room-seminars-start').fire('click');const post=h.requests.find(r=>r.url==='/api/seminars'&&r.body);assert.deepEqual(post.body,{input:'未提交草稿',clarifications:[]});assert.equal(post.opts.headers['X-Co-Agent-Token'],'synthetic-token');assert.equal(post.opts.method,'POST');assert.match(main.textContent,/排队中/);
   await h.app.actions.selectSeminar('s1');assert.equal(h.app.snapshot().chat.seminars.selected.seminarId,'s1');
   await h.app.actions.showView('catalog');assert.equal(page.hidden,true);assert.ok(!h.doc.getElementById('catalog').closest('[hidden]'));
 });
@@ -183,7 +183,7 @@ test('v040 switching layouts keeps the 圆桌 room, its draft and selection',asy
 test('v040 failed 圆桌 records expose retry without inventing consensus, escaped content stays literal',async t=>{
   const h=await appFixture(t,'bento');h.data.records.set('bad',record('bad',{status:'failed',error:'<img onerror=x>',result:null}));h.data.list=listing([h.data.records.get('bad')]);await h.app.actions.selectSeminar('bad');await h.app.actions.openSeminars();
   const main=h.doc.querySelector('.room-main[data-room="seminars"]');assert.match(main.textContent,/<img onerror=x>/);assert.equal(main.querySelector('img'),null);assert.ok(h.doc.getElementById('room-seminars-retry'));assert.equal(main.querySelector('.room-unanimous'),null);
-  await h.doc.getElementById('room-seminars-retry').fire('click');assert.deepEqual(h.requests.find(r=>r.url==='/api/seminars'&&r.body).body,{input:record().input});
+  await h.doc.getElementById('room-seminars-retry').fire('click');assert.deepEqual(h.requests.find(r=>r.url==='/api/seminars'&&r.body).body,{input:record().input,clarifications:[]});
 });
 test('v011 stage/time labels use server evidence and preserve unknowns',async()=>{
   const {seminarStatus}=await import('../public/seminars.js');const start='2026-10-08T01:00:00Z';

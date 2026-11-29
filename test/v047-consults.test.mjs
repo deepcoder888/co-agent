@@ -17,6 +17,7 @@ async function mounted(t, { active = 1 } = {}) {
   const front = await mountApp(doc, async (url, opts = {}) => {
     const body = opts.body ? JSON.parse(opts.body) : undefined; let value = { items: [], unavailable: [] };
     if (url === '/api/registry') value = registry; else if (url === '/api/stats') value = { perAgent: {}, sources: [], limitedReasons: [] };
+    else if (url === '/api/rooms/clarify') value = { enough: true, questions: [] };
     else if (url === '/api/settings') value = { ui: 'threepane', recommend: {} };
     else if (url === '/api/consults' && body) { posts.push(body); value = { consultId: 'k2' }; }
     else if (url === '/api/consults?limit=30') value = { items: [running], running: { consultId: 'k1', status: 'running' }, active: posts.length ? active + 1 : active, parallel: 3 };

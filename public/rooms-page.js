@@ -14,6 +14,7 @@ export const rooms = [['chat', '对话'], ['seminars', '圆桌'], ['consults', '
 const roomTitles = { seminars: '圆桌讨论', consults: '会诊室', councils: '顾问团' };
 const active = record => ['queued', 'running'].includes(record?.status);
 const firstLine = (text, n = 40) => Array.from(String(text || '').trim().split(/\r?\n/)[0]).slice(0, n).join('');
+const phaseText = record => record.phase === 'synthesizing' ? '综合中' : record.phase === 'discussing' ? '讨论中' : '会诊中';
 const lensName = id => consultLenses.find(l => l[0] === id)?.[1] || id;
 
 export function renderRooms(ctx, model, host) {
@@ -121,12 +122,12 @@ export function renderRooms(ctx, model, host) {
     }
     return region(doc, 'section', 'chat-side-block', node(doc, 'h2', title, 'chat-side-label'), ul);
   };
-  const authorSheet = (key, member, book, body, extra = []) => {
+  const authorSheet = (key, member, book, body, extra = [], transcript) => {
     const card = node(doc, 'article', undefined, 'chat-answer room-author status-done'); setStyle(card, { '--cloth': clothOf(member.id || member.name) });
     const toggle = button('读全文', '', () => { const open = !v.open.has(key); open ? v.open.add(key) : v.open.delete(key); show(open); }, `展开 ${member.name} 的全文`, 'room-read');
     const text = region(doc, 'div', 'chat-answer-body room-author-body', ...extra, body);
     const show = open => { card.className = `chat-answer room-author status-done${open ? ' is-open' : ''}`; toggle.textContent = open ? '收起' : '读全文'; toggle.setAttribute('aria-expanded', String(open)); };
-    card.append(region(doc, 'header', 'chat-answer-head', markAgentLink(node(doc, 'h3', member.name, 'chat-answer-name'), member.id), node(doc, 'span', book, 'chat-answer-book')), text, toggle);
+    card.append(region(doc, 'header', 'chat-answer-head', markAgentLink(node(doc, 'h3', member.name, 'chat-answer-name'), member.id), node(doc, 'span', book, 'chat-answer-book'), ...transcriptMark(transcript)), text, toggle);
     show(v.open.has(key)); return card;
   };
   const follow = model.follow || {};
@@ -167,10 +168,11 @@ export function renderRooms(ctx, model, host) {
 
   if (room === 'seminars') {
     const s = model.seminars || { items: [] }, fresh = model.fresh?.seminars || !s.selected && !s.items.length, record = fresh ? null : s.selected;
+    const displayRecord = record ? { ...record, result: record.result || record.discussion } : null;
     const live = s.items.filter(active).length;
     v.meta.textContent = `${live ? `${live} 场进行中 · ` : ''}共 ${s.items.length} 场`;
     v.notice.textContent = s.busy ? '正在提交或等待确认…' : ''; v.error.textContent = s.error || '';
-    const participants = record?.result ? seminarParticipants(record, { agents }) : [];
+    const participants = displayRecord?.result ? seminarParticipants(displayRecord, { agents }) : [];
     const members = participants.map(p => ({ ...person(p.id), name: p.name, id: p.id || p.agent }));
     const listKey = JSON.stringify([s.items, record?.seminarId, fresh]);
     const rows = s.items.map(item => [item.seminarId, firstLine(item.input) || '问题未载明',
@@ -186,7 +188,7 @@ export function renderRooms(ctx, model, host) {
     if (v.sideKey !== sideKey) {
       v.sideKey = sideKey;
       v.extra.replaceChildren(...(participants.length ? [roster(`这场圆桌 · ${participants.length} 位作者`, participants.map(p => ({ id: p.id, name: p.name,
-        book: person(p.id).shortTitle, state: (record.result.perAgent || []).find(x => [p.id, p.agent].includes(x.id || x.agent))?.coverage || '' })))] : []));
+        book: person(p.id).shortTitle, state: (displayRecord.result.perAgent || []).find(x => [p.id, p.agent].includes(x.id || x.agent))?.coverage || '' })))] : []));
     }
     v.lead.textContent = record ? `圆桌讨论 · ${record.mode === 'explicit' ? '指定了' : '自动选了'} ${participants.length || '3–5'} 位作者 · 由 Codex 主持` : '';
     v.toolbar.hidden = !record && !s.items.length; v.layoutButtons[0].parentElement.hidden = !record?.result;
@@ -199,14 +201,15 @@ export function renderRooms(ctx, model, host) {
         // v0.48 (2026-11-07): a new 圆桌 starts from the toolbar too, as in 会诊室.
         v.tools.append(button('＋ 新开一场圆桌', 'seminars-new-main', () => a.newRoomRecord('seminars'), '新开一场圆桌；进行中的圆桌照常继续', 'chat-chip room-tool'));
         const terms = (record.result?.terms || record.terms || []).map(t => [t.zh, t.en, t.fr].filter(Boolean).join(' · ')).join(' / ');
-        v.content.append(bubble(record.input, [clock(record.createdAt), terms].filter(Boolean).join(' · ')));
+        v.content.append(bubble(record.input, [clock(record.createdAt), terms].filter(Boolean).join(' · ')), ...recordNotes(record));
         if (active(record)) v.content.append(waiting(`${seminarStatus(record)}。主持人选好作者、收齐各自的看法后写综合，完成后自动出现在这里。`));
         if (record.status === 'failed') {
           const sheet = paper('room-failed', '综', '这场圆桌没有完成', '失败');
           sheet.append(node(doc, 'p', record.error || '原因未载明', 'room-error-text'),
-            region(doc, 'div', 'room-paper-foot', button('重试', `seminars-retry`, () => record.mode === 'explicit' ? a.rerunSeminar(record.seminarId, record.requestedAgents) : a.startSeminar(record.input), '重新开这场圆桌', 'chat-tool')));
+            region(doc, 'div', 'room-paper-foot', ...(record.discussion ? [button('重新综合', 'seminars-resynthesize', () => a.resynthesizeRoom('seminars', record.seminarId), '只重新综合已有讨论', 'chat-tool')] : [button('重试', `seminars-retry`, () => record.mode === 'explicit' ? a.rerunSeminar(record.seminarId, record.requestedAgents) : a.startSeminar(record.input), '重新开这场圆桌', 'chat-tool')])));
           v.content.append(sheet);
         }
+        if (!record.result && record.discussion) v.content.append(seminarAuthors(displayRecord, participants));
         if (record.thinkError) v.content.append(node(doc, 'p', `THINK 另存失败：${record.thinkError}`, 'room-note'));
         if (record.result) {
           const add = button('加人重跑', 'seminars-add', () => a.openSeminarAddPicker(record.seminarId), '加几位作者重开这场圆桌', 'chat-chip room-tool');
@@ -228,13 +231,13 @@ export function renderRooms(ctx, model, host) {
     const live = c.items.filter(consultActive).length;
     v.meta.textContent = `${live ? `${live} 次进行中 · ` : ''}共 ${c.items.length} 次`;
     v.notice.textContent = c.busy ? '正在提交或等待确认…' : ''; v.error.textContent = c.error || '';
-    const result = record?.result, lensAgents = (result?.lenses || []).map(l => { const agent = byCodexName(l.agent); return { ...l, id: agent?.id || l.agent, name: agent?.name || l.name || l.agent }; });
+    const result = record?.result, lensAgents = (result?.lenses || record?.discussion?.lenses || []).map(l => { const agent = byCodexName(l.agent); return { ...l, id: agent?.id || l.agent, name: agent?.name || l.name || l.agent }; });
     const members = lensAgents.map(l => ({ ...person(l.id), name: l.name, id: l.id }));
     const listKey = JSON.stringify([c.items, record?.consultId, fresh]);
     if (v.listKey !== listKey) {
       v.listKey = listKey;
       v.records.replaceChildren(...c.items.map(item => recordItem(item.consultId, firstLine(item.situation) || '处境未载明',
-        [clock(item.createdAt), consultActive(item) ? '会诊中' : item.status === 'failed' ? '失败' : `${item.result?.lenses?.length || item.requestedLenses?.length || 0} 个视角`].join(' · '),
+        [clock(item.createdAt), consultActive(item) ? phaseText(item) : item.status === 'failed' ? '失败' : `${item.result?.lenses?.length || item.requestedLenses?.length || 0} 个视角`].join(' · '),
         item.consultId === record?.consultId, () => a.selectConsult(item.consultId))));
       if (!c.items.length) v.records.append(node(doc, 'li', '还没有会诊', 'chat-list-empty'));
     }
@@ -245,7 +248,7 @@ export function renderRooms(ctx, model, host) {
     }
     v.lead.textContent = record ? `会诊室 · ${lensAgents.length || '3–5'} 个视角 · 由 Codex 进行` : '';
     const history = historyMenu('会诊记录', listKey, c.items.map(item => [item.consultId, firstLine(item.situation) || '处境未载明',
-      [clock(item.createdAt), consultActive(item) ? '会诊中' : item.status === 'failed' ? '失败' : `${item.result?.lenses?.length || item.requestedLenses?.length || item.count || 0} 个视角`].join(' · '),
+      [clock(item.createdAt), consultActive(item) ? phaseText(item) : item.status === 'failed' ? '失败' : `${item.result?.lenses?.length || item.requestedLenses?.length || item.count || 0} 个视角`].join(' · '),
       item.consultId === record?.consultId, () => a.selectConsult(item.consultId)]));
     v.toolbar.hidden = !record && !c.items.length; v.layoutButtons[0].parentElement.hidden = !result;
     const contentKey = JSON.stringify([fresh, record, c.running, c.active, c.busy, c.items.length > 0]);
@@ -261,11 +264,14 @@ export function renderRooms(ctx, model, host) {
         const another = button('＋ 新开一次会诊', 'consults-new-main', () => a.newRoomRecord('consults'), '新开一次会诊；进行中的会诊照常继续', 'chat-chip room-tool');
         v.tools.append(another, rerun, remove);
         const options = (record.options || result?.options || []).map((o, i) => typeof o === 'string' ? `${'ABCDE'[i]}. ${o}` : `${o.id || 'ABCDE'[i]}. ${o.text}`);
-        v.content.append(bubble(record.situation, [clock(record.createdAt), options.length ? `选项：${options.join(' / ')}` : '选项由 AI 提出'].join(' · ')));
-        if (consultActive(record)) v.content.append(waiting('正在会诊。几位作者从各自的视角分析完，备忘录会自动出现在这里。'));
+        v.content.append(bubble(record.situation, [clock(record.createdAt), options.length ? `选项：${options.join(' / ')}` : '选项由 AI 提出'].join(' · ')), ...recordNotes(record));
+        if (consultActive(record)) v.content.append(waiting(`${phaseText(record)}。完成后备忘录会自动出现在这里。`));
         if (record.status === 'failed' || record.error && !result) {
-          const sheet = paper('room-failed', '诊', '这次会诊没有完成', '失败'); sheet.append(node(doc, 'p', record.error || '原因未载明', 'room-error-text')); v.content.append(sheet);
+          const sheet = paper('room-failed', '诊', '这次会诊没有完成', '失败'); sheet.append(node(doc, 'p', record.error || '原因未载明', 'room-error-text'));
+          if (record.discussion) sheet.append(button('重新综合', 'consults-resynthesize', () => a.resynthesizeRoom('consults', record.consultId), '只重新综合已有讨论', 'chat-tool'));
+          v.content.append(sheet);
         }
+        if (!result && record.discussion) v.content.append(consultAuthors({ ...record, result: record.discussion }, lensAgents));
         if (result) v.content.append(consultMemo(record, lensAgents), consultAuthors(record, lensAgents), v.followWrap);
       }
     }
@@ -335,6 +341,48 @@ export function renderRooms(ctx, model, host) {
     const sheet = paper('room-waiting', '…', '正在进行', ''); sheet.setAttribute('aria-busy', 'true'); sheet.append(node(doc, 'p', text, 'chat-waiting')); return sheet;
   }
 
+  function transcriptMark(state) {
+    if (state === 'edited') return [node(doc, 'small', '主持人转录与原文不一致，下面显示的是原文', 'room-unverified')];
+    if (state === 'missing') return [node(doc, 'small', '未找到子 Agent 原文，下面是主持人转录', 'room-note')];
+    return [];
+  }
+  function recordNotes(record) {
+    const notes = [], answers = (record.clarifications || []).filter(c => c.answer.trim());
+    if (answers.length) notes.push(section('补充说明', ...answers.map(c => region(doc, 'p', '', node(doc, 'strong', c.question), node(doc, 'span', `：${c.answer}`)))));
+    if (record.ranking) notes.push(node(doc, 'p', `检索参考：与问题的字面匹配度最高的 ${record.ranking.length} 本书已在目录中标出，主持人可以不限于它们`, 'room-note'));
+    return notes;
+  }
+  function syncClarify(state, sheet, rerun) {
+    if (!v.clarifyBox) {
+      const checkbox = node(doc, 'input'); checkbox.type = 'checkbox'; checkbox.id = `room-${room}-clarify`;
+      checkbox.addEventListener('change', () => a.setRoomClarify(room, checkbox.checked));
+      const box = region(doc, 'section', 'room-clarify', region(doc, 'div', 'room-choice', checkbox, label('开始前先检查问题是否清楚', checkbox.id)));
+      const questions = node(doc, 'div'); questions.setAttribute('aria-live', 'polite'); box.append(questions); sheet.append(box);
+      Object.assign(v, { clarifyBox: box, clarifyCheckbox: checkbox, clarifyQuestions: questions });
+    }
+    const clarification = state.clarify || { enabled: room === 'consults', questions: [] };
+    v.clarifyBox.hidden = rerun; v.clarifyCheckbox.checked = clarification.enabled;
+    v.clarifyCheckbox.disabled = state.busy || clarification.loading;
+    const key = JSON.stringify([clarification.loading, clarification.error, clarification.questions.map(q => [q.question, q.why]), state.busy]);
+    if (v.clarifyKey === key) return;
+    v.clarifyKey = key; v.clarifyQuestions.replaceChildren();
+    if (clarification.loading) { v.clarifyQuestions.append(node(doc, 'p', '正在检查问题…', 'room-note')); return; }
+    const start = skip => room === 'seminars' ? a.startSeminar(v.openInput.value, true, skip) : a.startConsult(true, skip);
+    if (clarification.error) v.clarifyQuestions.append(node(doc, 'p', clarification.error, 'room-error-text'));
+    for (const [i, q] of clarification.questions.entries()) {
+      const input = node(doc, 'textarea', undefined, 'room-field'); input.id = `room-${room}-clarification-${i}`; input.rows = 2; input.maxLength = 500; input.value = q.answer || ''; input.disabled = state.busy;
+      input.setAttribute('data-focus-key', input.id); input.addEventListener('input', () => a.setRoomClarificationAnswer(room, i, input.value));
+      v.clarifyQuestions.append(label(q.question, input.id), node(doc, 'small', q.why, 'room-note'), input);
+    }
+    if (clarification.questions.length) {
+      const answered = button('带上回答开始', `${room}-clarify-start`, () => start(false), undefined, 'room-primary');
+      const skip = button('跳过，直接开始', `${room}-clarify-skip`, () => start(true), undefined, 'chat-tool');
+      answered.disabled = skip.disabled = state.busy; v.clarifyQuestions.append(answered, skip);
+    } else if (clarification.error) {
+      const direct = button('直接开始', `${room}-clarify-direct`, () => start(true), undefined, 'room-primary'); direct.disabled = state.busy; v.clarifyQuestions.append(direct);
+    }
+  }
+
   // ---- 圆桌讨论 ----
   function seminarOpening() {
     if (!v.openSheet) {
@@ -364,7 +412,8 @@ export function renderRooms(ctx, model, host) {
     v.openCount.textContent = `${n} / 2000 字${full ? ` · 已有 ${s.active} 场圆桌在进行，等其中一场结束再开` : s.active ? ` · 另有 ${s.active} 场圆桌在进行` : ''}`;
     const short = (s.ready ?? 3) < 3;
     v.openNeed.textContent = short ? `圆桌${roomShortage(3, s.ready, READY_TEXT)}` : ''; v.openNeed.hidden = !short;
-    v.openStart.disabled = s.busy || full || short || !text.trim() || n > 2000;
+    syncClarify(s, v.openSheet, false);
+    v.openStart.disabled = s.busy || s.clarify?.loading || s.clarify?.pending || full || short || !text.trim() || n > 2000;
   }
   function seminarSynthesis(record, participants) {
     const result = record.result, memberFor = ref => participants.find(p => [p.id, p.agent, p.name].includes(ref));
@@ -383,7 +432,7 @@ export function renderRooms(ctx, model, host) {
       const tone = point.strength === '全员一致' ? 'room-unanimous' : point.strength === '多数同意' ? 'room-majority' : 'room-unsure';
       points.append(region(doc, 'li', '', node(doc, 'span', point.text), node(doc, 'span', ` ${point.strength || '共识未确认'}`, tone), ...cited('支持', point.support, point.evidence)));
     }
-    const divergences = (result.divergences || []).map(d => region(doc, 'p', '', node(doc, 'strong', `${d.topic}：`),
+    const divergences = (result.divergences || []).map(d => region(doc, 'p', '', node(doc, 'strong', `${d.kind ? `【${d.kind}】` : ''}${d.topic}：`),
       node(doc, 'span', (d.positions || []).map(p => `${nameOf(p.agent)}：${p.view}${p.verified === false ? '（未在原文中找到）' : ''}`).join('；'))));
     const actions = node(doc, 'ol');
     for (const item of result.actions || []) actions.append(region(doc, 'li', '', node(doc, 'span', item.text), ...cited('依据', item.basis, item.evidence)));
@@ -395,7 +444,7 @@ export function renderRooms(ctx, model, host) {
       section('共同答案', node(doc, 'p', result.commonAnswer?.summary || '暂无共同答案'), points),
       section('分歧', ...(divergences.length ? divergences : [node(doc, 'p', '未列出分歧点。')])),
       section('行动建议', actions)));
-    if (record.strengthCorrected || result.strengthCorrected || (result.commonAnswer?.points || []).some(p => p.strengthCorrected)) sheet.append(node(doc, 'p', '共识强度已由服务器按支持人数修正。', 'room-note'));
+    if (record.strengthCorrected || result.strengthCorrected || (result.commonAnswer?.points || []).some(p => p.strengthCorrected)) sheet.append(node(doc, 'p', result.synthesis ? '共识强度已由服务器按覆盖程度权重修正。' : '共识强度已由服务器按支持人数修正。', 'room-note'));
     const check = result.sourceCheck;
     if (check) sheet.append(node(doc, 'p', check.unverified ? `原文回查：综合引用的 ${check.total} 处依据中有 ${check.unverified} 处未在作者原文中找到，已逐条标出。`
       : `原文回查：综合引用的 ${check.total} 处依据均见于作者原文。`, 'room-note'));
@@ -407,7 +456,7 @@ export function renderRooms(ctx, model, host) {
     for (const item of record.result.perAgent || []) {
       const id = item.id || item.agent, p = participants.find(x => [x.id, x.agent].includes(id)) || { id, name: id };
       const extra = p.reason ? [node(doc, 'p', `选择理由：${p.reason}`, 'room-reason')] : [];
-      grid.append(authorSheet(`${record.seminarId}/${id}`, { id: p.id || id, name: p.name }, [person(p.id).shortTitle, item.coverage].filter(Boolean).join(' · '), renderMarkdown(doc, item.analysis || ''), extra));
+      grid.append(authorSheet(`${record.seminarId}/${id}`, { id: p.id || id, name: p.name }, [person(p.id).shortTitle, item.coverage].filter(Boolean).join(' · '), renderMarkdown(doc, item.analysis || ''), extra, item.transcript));
     }
     return grid;
   }
@@ -491,7 +540,8 @@ export function renderRooms(ctx, model, host) {
     const shortage = have < need ? `会诊${draft.explicit ? '指定视角' : `自动选择 ${need} 本`}${roomShortage(need, have, draft.explicit ? ' Codex 能用' : READY_TEXT)}` : '';
     v.consultValidation.textContent = shortage || consultDraftError(draft);
     const full = c.active >= c.parallel;
-    v.consultStart.disabled = busy || full || !!shortage || !!consultDraftError(draft);
+    syncClarify(c, v.consultSheet, !!draft.parentId);
+    v.consultStart.disabled = busy || c.clarify?.loading || c.clarify?.pending || full || !!shortage || !!consultDraftError(draft);
     v.consultStart.textContent = full ? `已有 ${c.active} 场会诊在进行` : c.active ? `开始会诊（另有 ${c.active} 场在进行）` : '开始会诊';
   }
   function consultMemo(record, lensAgents) {
@@ -518,7 +568,7 @@ export function renderRooms(ctx, model, host) {
     const scroll = region(doc, 'div', 'room-table-scroll', table); scroll.setAttribute('tabindex', '0'); scroll.setAttribute('aria-label', '选项与视角对照表，可横向滚动');
     sheet.append(scroll, region(doc, 'div', 'room-synthesis-grid',
       section('主要风险', list('ul', memo.risks.map(x => region(doc, 'li', '', node(doc, 'span', x.text), node(doc, 'small', ` · ${refs(x)}`))))),
-      section('视角之间的冲突', ...(memo.tensions.length ? memo.tensions.map(t => region(doc, 'p', '', node(doc, 'strong', `${t.topic}：`),
+      section('视角之间的冲突', ...(memo.tensions.length ? memo.tensions.map(t => region(doc, 'p', '', node(doc, 'strong', `${t.kind ? `【${t.kind}】` : ''}${t.topic}：`),
         node(doc, 'span', t.positions.map(p => `${author(p.agent)}：${p.view}${p.note ? `（${p.note}）` : ''}`).join('；')))) : [node(doc, 'p', '未列出冲突。')])),
       section('下一步行动', list('ol', memo.nextSteps.map(x => region(doc, 'li', '', node(doc, 'span', x.text), node(doc, 'small', ` · ${refs(x)}`)))))),
       memo.missingInfo.length ? section('会改变结论的信息', list('ul', memo.missingInfo)) : node(doc, 'span'),
@@ -531,7 +581,7 @@ export function renderRooms(ctx, model, host) {
     for (const p of record.result.perLens) {
       const l = lensAgents.find(x => x.lens === p.lens) || { id: p.agent, name: p.agent, lens: p.lens };
       grid.append(authorSheet(`${record.consultId}/${p.lens}`, { id: l.id, name: `${lensName(p.lens)} · ${l.name}` }, l.bookLabel || person(l.id).shortTitle,
-        renderMarkdown(doc, p.analysis || ''), l.reason ? [node(doc, 'p', `选择理由：${l.reason}`, 'room-reason')] : []));
+        renderMarkdown(doc, p.analysis || ''), l.reason ? [node(doc, 'p', `选择理由：${l.reason}`, 'room-reason')] : [], p.transcript));
     }
     return grid;
   }
@@ -627,7 +677,7 @@ export function renderRooms(ctx, model, host) {
         const chips = node(doc, 'div', undefined, 'room-originals'), originals = node(doc, 'div', undefined, 'room-original-list');
         for (const entry of s.result.perMember) {
           const member = s.memberSnapshot.find(m => (m.platforms?.codex?.name || m.name) === entry.agent), name = member?.name || entry.agent, openKey = `${s.sessionId}/${entry.agent}`;
-          const text = region(doc, 'article', 'chat-answer room-original status-done', region(doc, 'header', 'chat-answer-head', node(doc, 'h3', `${name} 的原文`, 'chat-answer-name')), renderMarkdown(doc, entry.analysis || ''));
+          const text = region(doc, 'article', 'chat-answer room-original status-done', region(doc, 'header', 'chat-answer-head', node(doc, 'h3', `${name} 的原文`, 'chat-answer-name'), ...transcriptMark(entry.transcript)), renderMarkdown(doc, entry.analysis || ''));
           setStyle(text, { '--cloth': clothOf(member?.id || name) }); text.hidden = !v.open.has(openKey);
           const chip = button(`${name} 的原文`, '', () => { const show = !v.open.has(openKey); show ? v.open.add(openKey) : v.open.delete(openKey); text.hidden = !show; chip.setAttribute('aria-expanded', String(show)); }, `${name} 在这次会议里的原文`, 'chat-chip room-tool');
           chip.setAttribute('aria-expanded', String(!text.hidden)); chips.append(chip); originals.append(text);

@@ -1,3 +1,4 @@
+import { roomClarifier } from './room-clarify.js';
 import { confirmMembers } from './calls.js';
 import { bookLabel, roomReady } from './display.js';
 
@@ -33,6 +34,7 @@ export function createConsults({ api, getRegistry, confirm, permissionText, onSt
   const snapshot = () => structuredClone({ ...state, books: (getRegistry()?.agents || []).filter(a => a.kind === 'book')
     .map(a => ({ id: a.id, name: a.name, bookLabel: bookLabel(a), available: !!a.platforms?.codex?.available, ready: roomReady(a) })) });
   const emit = () => { if (!disposed) onState(snapshot()); };
+  const clarification = roomClarifier('consult', api, emit); state.clarify = clarification.state;
   const running = () => !!state.running || state.items.some(consultActive) || consultActive(state.selected);
   // v0.47: up to `parallel` consults at once (the server sends the limit); a new one can start while others run.
   const full = () => state.active >= state.parallel;
@@ -54,7 +56,7 @@ export function createConsults({ api, getRegistry, confirm, permissionText, onSt
     if (disposed) return;
     clearTimer(timer); const version = ++listVersion, selection = detailVersion;
     try {
-      const value = await api('/api/consults?limit=30');
+      const [, value] = await Promise.all([clarification.load(), api('/api/consults?limit=30')]);
       if (disposed || version !== listVersion || selection !== detailVersion) return;
       if (!Array.isArray(value.items)) throw new Error('会诊列表响应无效');
       state.items = value.items; state.running = value.running ?? null;
@@ -78,11 +80,13 @@ export function createConsults({ api, getRegistry, confirm, permissionText, onSt
     if (selected.some(a => !a || a.kind !== 'book')) throw new Error('所选书籍已移除，请重新选择');
     return structuredClone(selected);
   }
-  async function startConsult() {
-    if (disposed || state.busy) return false;
+  async function startConsult(bypass = false, skip = false) {
+    if (disposed || state.busy || state.clarify.loading) return false;
     if (full()) { state.error = `最多同时进行 ${state.parallel} 场会诊，请等其中一场结束`; emit(); return false; }
     const draft = structuredClone(state.draft);
     const invalid = consultDraftError(draft); if (invalid) { state.error = invalid; emit(); return false; }
+    if (!draft.parentId && !bypass && state.clarify.enabled && !await clarification.check(draft.situation, draft.options)) return false;
+    if (disposed || state.busy) return false;
     state.busy = true; state.error = ''; emit();
     try {
       let flags = {}, selected;
@@ -92,7 +96,7 @@ export function createConsults({ api, getRegistry, confirm, permissionText, onSt
         if (!flags || disposed) return false;
         if (JSON.stringify(selected) !== JSON.stringify(members(draft))) throw new Error('Agent 信息已变化，请重新选择并确认');
       }
-      const body = { situation: draft.situation, options: draft.options, ...(draft.explicit ? { lenses: draft.lenses } : { count: draft.count }),
+      const body = { clarifications: draft.parentId ? draft.clarifications || [] : clarification.answers(skip), situation: draft.situation, options: draft.options, ...(draft.explicit ? { lenses: draft.lenses } : { count: draft.count }),
         ...(draft.parentId ? { parentId: draft.parentId } : {}), ...flags };
       let value;
       try { value = await api('/api/consults', body); }
@@ -115,7 +119,7 @@ export function createConsults({ api, getRegistry, confirm, permissionText, onSt
       if (disposed) return false;
       if (typeof value?.consultId !== 'string' || !value.consultId) throw new Error('会诊提交响应无效');
       listVersion++; detailVersion++; selectedId = value.consultId; state.selected = null;
-      state.running = { consultId: selectedId, status: 'queued' }; state.active++; state.draft = emptyDraft(); onOpen();
+      state.running = { consultId: selectedId, status: 'queued' }; state.active++; state.draft = emptyDraft(); clarification.reset(); onOpen();
       await refresh(); return true;
     } catch (e) {
       if (!disposed) {
@@ -135,7 +139,7 @@ export function createConsults({ api, getRegistry, confirm, permissionText, onSt
       if (!record || disposed) return;
       if (consultActive(record)) throw new Error('原会诊尚未结束');
       state.draft = { situation: record.situation, options: (record.options || record.result?.options || []).map(o => o.text),
-        explicit: record.mode === 'explicit', count: consultCounts.includes(record.count) ? record.count : 3, lenses: structuredClone(record.requestedLenses || []), parentId: id };
+        explicit: record.mode === 'explicit', count: consultCounts.includes(record.count) ? record.count : 3, lenses: structuredClone(record.requestedLenses || []), parentId: id, clarifications: record.clarifications || [] };
       state.error = ''; onOpen(); emit();
     } catch (e) { state.error = e.message; emit(); }
   }
@@ -155,8 +159,17 @@ export function createConsults({ api, getRegistry, confirm, permissionText, onSt
     finally { state.busy = false; emit(); schedule(); }
   }
   return { snapshot, refresh, selectConsult, startConsult, rerunConsult, deleteConsult,
-    setConsultDraft(patch) { if (!disposed && !state.busy) { for (const key of ['situation', 'options', 'explicit', 'count', 'lenses']) if (Object.hasOwn(patch, key)) state.draft[key] = structuredClone(patch[key]); emit(); } },
+    setClarify: value => clarification.setEnabled(value),
+    setClarificationAnswer: (i, value) => clarification.answer(i, value),
+    async resynthesize(id) {
+      if (disposed || state.busy) return false;
+      state.busy = true; state.error = ''; emit();
+      try { await api('/api/consults/' + encodeURIComponent(id) + '/resynthesize', {}); selectedId = id; await refresh(); return true; }
+      catch (error) { state.error = error.message; return false; }
+      finally { state.busy = false; emit(); schedule(); }
+    },
+    setConsultDraft(patch) { if (!disposed && !state.busy) { clarification.reset(); for (const key of ['situation', 'options', 'explicit', 'count', 'lenses']) if (Object.hasOwn(patch, key)) state.draft[key] = structuredClone(patch[key]); emit(); } },
     async openConsults() { if (!disposed) { onOpen(); await refresh(); } },
-    dispose() { disposed = true; listVersion++; detailVersion++; clearTimer(timer); },
+    dispose() { disposed = true; clarification.reset(); listVersion++; detailVersion++; clearTimer(timer); },
   };
 }

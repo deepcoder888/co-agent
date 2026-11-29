@@ -67,6 +67,23 @@ const until = async (predicate, ms = 12000) => {
   while (!predicate()) { if (Date.now() > end) throw new Error('等待测试状态超时'); await new Promise(r => setTimeout(r, 20)); }
 };
 
+test('v054 council restores child originals without changing synthesized memory', async t => {
+  const original = '本书原文：每次观察都应保留实际发生的事实。';
+  const h = await setup(t, { verifier: async () => ({ state: 'verified', answers: new Map([
+    ['ONE', { text: original }], ['TWO', null],
+  ]) }) });
+  const c = await h.create(), s = await h.run(c.councilId);
+  assert.equal(s.status, 'done');
+  assert.equal(s.result.perMember[0].analysis, original);
+  assert.equal(s.result.perMember[0].transcript, 'edited');
+  assert.equal(s.result.perMember[0].hostAnalysis, output(s).perMember[0].analysis);
+  assert.equal(s.result.perMember[1].transcript, 'missing');
+  assert.equal(s.result.perMember[1].analysis, output(s).perMember[1].analysis);
+  assert.equal(Object.hasOwn(s.verify, 'answers'), false);
+  const expected = synthesizeMemory(s.memoryBefore, validateCouncil(output(s), s), s.report, at, 1);
+  assert.deepEqual((await h.engine.get(c.councilId)).memory, expected.memory);
+});
+
 test('v035 3.6 C4 code synthesizes IDs, dates, review states, changes and bounded reports', () => {
   const before = initial(), frozen = structuredClone(before), r = record(before), raw = output(r);
   const checked = validateCouncil(raw, r), merged = synthesizeMemory(before, checked, '第二份汇报', '2026-10-25', 3);

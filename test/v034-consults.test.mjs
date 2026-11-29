@@ -1,3 +1,4 @@
+import { twoPhase, processOutput } from './fixtures/room-quality.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -9,7 +10,8 @@ import { fixture, put, jsonl } from './fixtures/helpers.mjs';
 import { appDocument } from './fixtures/app.mjs';
 import { loadConfig } from '../src/config.mjs';
 import { createApp } from '../src/server.mjs';
-import { createConsults } from '../src/consults/index.mjs';
+import { createConsults as engineConsults } from '../src/consults/index.mjs';
+const createConsults = (config, registry, options) => engineConsults(config, registry, twoPhase(options));
 import { consultSchema, consultPrompt, validateConsult, runConsultProcess } from '../src/consults/runner.mjs';
 import { verifyConsult } from '../src/consults/verify.mjs';
 import { lenses } from '../src/consults/lenses.mjs';
@@ -32,7 +34,7 @@ function output(r = record()) {
     perLens: selected.map(l => ({ lens: l.lens, agent: l.agent, analysis: `BOOK：第三章\r\nINFERENCE：${l.agent} 原文，不删改。`,
       optionNotes: options.map((o, i) => ({ option: o.id, assessment: i ? '中性' : '有利', note: `${l.agent} 对 ${o.id} 的理由` })) })),
     memo: { recommendation: { option: 'A', confidence: '中', rationale: '先试行再观察', basis }, risks: [{ text: '执行成本', basis }],
-      tensions: [{ topic: '短期与长期', positions: selected.slice(0, 2).map(l => ({ agent: l.agent, view: '保留各自判断' })) }],
+      tensions: [{ topic: '短期与长期', kind: '适用条件', positions: selected.slice(0, 2).map(l => ({ agent: l.agent, view: '保留各自判断' })) }],
       nextSteps: [1, 2, 3].map(i => ({ text: `行动 ${i}`, basis })), missingInfo: ['需要观察时段反馈'] } };
 }
 async function setup(t, options = {}, list = agents) {
@@ -51,10 +53,10 @@ function fakeOutput(value, calls = [], { hang = false, malformed = false, code =
     child.stdin.on('finish', async () => {
       try {
         if (hang) return;
-        if (wait) await wait();
+        if (wait) await wait(call.prompt);
         if (hugeStdout) { child.stdout.write('x'.repeat(10 * 1024 * 1024 + 1)); return; }
         if (code) { child.stdout.write(JSON.stringify({ type: 'turn.failed', error: { message: 'fixture: model quota exhausted' } }) + '\n'); child.stderr.write('generic error'); }
-        await fs.writeFile(args[args.indexOf('-o') + 1], huge ? 'x'.repeat(10 * 1024 * 1024 + 1) : malformed ? '{' : JSON.stringify(typeof value === 'function' ? value(call.prompt) : value));
+        await fs.writeFile(args[args.indexOf('-o') + 1], huge ? 'x'.repeat(10 * 1024 * 1024 + 1) : malformed ? '{' : JSON.stringify(processOutput(typeof value === 'function' ? value(call.prompt) : value, call.prompt)));
         child.emit('close', code, null);
       } catch (e) { child.emit('error', e); }
     }); return child;
@@ -72,7 +74,7 @@ test('v034 D66 lens table and E16/E17 prompt preserve the exact contract and inp
   const prompt = consultPrompt(r, 'Alex');
   assert.ok(prompt.includes(r.situation)); assert.ok(prompt.includes('首先建议立即联系专业人士'));
   assert.ok(prompt.includes('不提供医疗处方、法律意见或具体投资交易指令'));
-  assert.ok(prompt.includes('全部派生之后才开始等待')); assert.ok(prompt.includes('原文，不得删改或总结'));
+  assert.ok(prompt.includes('全部派生之后才开始等待')); assert.ok(prompt.includes('原样返回每位作者的回答原文'));
   for (const l of lenses) assert.ok(prompt.includes(`${l.id}｜${l.name}｜${l.description}`));
   for (const a of agents) assert.ok(prompt.includes(`${a.name}｜${a.book.title}｜${a.book.author}｜学习｜简介`));
   // v0.53: the prompt of the v0.34 manual, kept verbatim in test/fixtures/templates (user named Alex).
@@ -123,7 +125,7 @@ const invalidOutputs = {
   'duplicate position': o => o.memo.tensions[0].positions[1].agent = 'ONE',
   'few nextSteps': o => o.memo.nextSteps.pop(), 'many nextSteps': o => o.memo.nextSteps.push(...o.memo.nextSteps),
   'many missingInfo': o => o.memo.missingInfo = Array(6).fill('信息'),
-  'analysis over 3000': o => o.perLens[0].analysis = '🙂'.repeat(3001), 'other field over 600': o => o.memo.risks[0].text = '🙂'.repeat(601),
+  'other field over 600': o => o.memo.risks[0].text = '🙂'.repeat(601),
 };
 for (const [name, mutate] of Object.entries(invalidOutputs)) test(`v034 3.6 rejects ${name}`, () => {
   const r = record(), o = output(r); mutate(o); assert.throws(() => validateConsult(o, r), { message: '会诊 JSON 格式、名单或选项引用无效' });
@@ -197,8 +199,8 @@ test('v034 E12 reconcile dead process, elapsed timeout and failed kill lock', as
   const dead={...base,consultId:randomUUID(),status:'running',pid:55};
   await put(path.join(h.config.dataDir,'consults',dead.consultId+'.json'),JSON.stringify(dead));await h.engine.recover();
   assert.equal((await h.engine.list()).active,1,'a live process keeps its consult running and counted');
-  alive=false;assert.equal((await h.engine.get(dead.consultId)).error,'进程中断');
-  alive=true;const old={...dead,consultId:randomUUID(),startedAt:'2026-10-23T01:00:00Z'};
+  alive=false;assert.equal((await h.engine.get(dead.consultId)).error,'综合失败：进程中断');
+  alive=true;const old={...dead,consultId:randomUUID(),phase:'discussing',synthesisStartedAt:null,startedAt:'2026-10-23T01:00:00Z'};
   await put(path.join(h.config.dataDir,'consults',old.consultId+'.json'),JSON.stringify(old));await h.engine.recover();
   assert.equal((await h.engine.get(old.consultId)).error,'超时未结束（可能已中断）');
   const failed=await setup(t,{runner:async()=>{throw Object.assign(Error('kill refused'),{processMayBeAlive:true,pid:123});},isAlive:()=>true});
@@ -246,7 +248,7 @@ test('v034 E11 E17 real runner uses stdin and preserves actual Codex errors, tim
 
 test('v034 3.1 config timeout merges and rejects invalid bounds', async t => {
   const {root}=await fixture(t),dir=path.join(root,'conf');const read=()=>loadConfig({env:{CO_AGENT_DATA_DIR:dir},home:root});
-  assert.deepEqual((await read()).consult,{timeoutMs:2700000});
+  assert.deepEqual((await read()).consult,{timeoutMs:2700000,synthesisTimeoutMs:600000});
   await put(path.join(dir,'config.json'),JSON.stringify({consult:{timeoutMs:200}}));assert.equal((await read()).consult.timeoutMs,200);
   for(const consult of [null,[],{timeoutMs:0},{timeoutMs:1.5},{timeoutMs:2147483648},{timeoutMs:'100'}]){await put(path.join(dir,'config.json'),JSON.stringify({consult}));await assert.rejects(read(),/consult/);}
 });
@@ -267,7 +269,7 @@ test('v034 3.7 verifies consultation marker, whitelist and parallel spawn orderi
 const registry = () => ({agents:structuredClone(agents),categories:['学习'],summary:{roles:0,books:6},sources:[],outOfScope:[],conflicts:[],missingFromDisk:[]});
 test('v034 HTTP E18 routes enforce token, Origin, limit and idempotent DELETE',async t=>{
   let app; t.after(()=>app?.close());const {config}=await fixture(t);
-  app=await createApp(config,{conceptAutoDaily:false,registryBuilder:async()=>registry(),consultOptions:{runner:async r=>output(r),verifier:async()=>({state:'unconfirmed'})}});await app.listen();
+  app=await createApp(config,{conceptAutoDaily:false,clarifyOptions:{runner:async()=>({enough:true,questions:[]})},registryBuilder:async()=>registry(),consultOptions:twoPhase({runner:async r=>output(r),verifier:async()=>({state:'unconfirmed'})})});await app.listen();
   const base=`http://127.0.0.1:${app.server.address().port}`;
   const request=(url,method,body,headers={})=>fetch(base+url,{method,headers:{'Content-Type':'application/json','X-Co-Agent-Token':app.token,...headers},...(body?{body:JSON.stringify(body)}:{})});
   for(const limit of ['0','201','1.5','abc','','1e2','Infinity'])assert.equal((await fetch(base+'/api/consults?limit='+limit)).status,400);
@@ -285,7 +287,7 @@ for (const ui of ['threepane','bento','editorial','shelf']) test(`v040 E17 E19 E
   let app,front,release;t.after(async()=>{release?.();front?.dispose();await app?.close();});
   const {config}=await fixture(t),calls=[],confirmations=[];
   const options=[{id:'A',text:'早上阅读'},{id:'B',text:'晚上阅读'}],r={...record(),options};
-  app=await createApp(config,{conceptAutoDaily:false,registryBuilder:async()=>registry(),consultOptions:{spawnImpl:fakeOutput(prompt=>{const value=output(r);if(prompt.includes('\n补充'))value.memo.recommendation.option=null;return value;},calls,{wait:()=>new Promise(resolve=>{release=resolve;})}),verifier:async()=>({state:'ok',parallel:{state:'ok'},violations:[]})}});await app.listen();
+  app=await createApp(config,{conceptAutoDaily:false,clarifyOptions:{runner:async()=>({enough:true,questions:[]})},registryBuilder:async()=>registry(),consultOptions:{spawnImpl:fakeOutput(prompt=>{const value=output(r);if(prompt.includes('\n补充'))value.memo.recommendation.option=null;return value;},calls,{wait:prompt=>prompt.includes('会诊综合')?Promise.resolve():new Promise(resolve=>{release=resolve;})}),verifier:async()=>({state:'ok',parallel:{state:'ok'},violations:[]})}});await app.listen();
   const base=`http://127.0.0.1:${app.server.address().port}`,{doc}=await appDocument(ui,app.token),requests=[];
   doc.createTextNode=text=>{const n=doc.createElement('text');n.textContent=text;return n;};
   front=await mountApp(doc,(url,opts={})=>{requests.push({url,opts});return fetch(base+url,opts);},{confirm:async(...args)=>{confirmations.push(args);return true;}});
@@ -339,9 +341,9 @@ test('v034 E5 E6 controller permissions, rejection draft, conflict and disposal'
     if(url==='/api/consults'){post++;assert.equal(body.writableConfirmed,true);assert.equal(body.sourcesConfirmed,true);throw Object.assign(Error('最多同时进行 3 场会诊，请等其中一场结束'),{status:409,data:{running:{consultId:'other',status:'running'},active:3,parallel:3}});}
     return {items:[],running:null};
   }});
-  c.setConsultDraft({situation:'保留草稿',options:['甲','乙'],explicit:true,lenses:explicit});assert.equal(await c.startConsult(),false);assert.equal(post,0);
-  approved=true;assert.equal(await c.startConsult(),false);assert.equal(post,1);assert.match(prompts.join(' '),/可写.*原书路径失效/);assert.equal(c.snapshot().draft.situation,'保留草稿');assert.equal(c.snapshot().running.consultId,'other');
-  await c.startConsult();assert.equal(post,1);c.dispose();const n=timers.length;await c.refresh();assert.equal(timers.length,n);
+  c.setConsultDraft({situation:'保留草稿',options:['甲','乙'],explicit:true,lenses:explicit});assert.equal(await c.startConsult(true),false);assert.equal(post,0);
+  approved=true;assert.equal(await c.startConsult(true),false);assert.equal(post,1);assert.match(prompts.join(' '),/可写.*原书路径失效/);assert.equal(c.snapshot().draft.situation,'保留草稿');assert.equal(c.snapshot().running.consultId,'other');
+  await c.startConsult(true);assert.equal(post,1);c.dispose();const n=timers.length;await c.refresh();assert.equal(timers.length,n);
 });
 
 test('v034 E5 controller confirms and retries a server-side sources conflict once',async()=>{
@@ -349,7 +351,7 @@ test('v034 E5 controller confirms and retries a server-side sources conflict onc
     if(url==='/api/registry')return registry();
     if(url==='/api/consults'){posts++;if(posts===1)throw Object.assign(Error('确认来源'),{status:409,data:{sourcesConfirmed:true}});assert.equal(body.sourcesConfirmed,true);return {consultId:id};}
     if(url.includes(id))return {...record(),consultId:id,status:'done'};return {items:[],running:null};
-  }});c.setConsultDraft({situation:'x',explicit:true,lenses:explicit});assert.equal(await c.startConsult(),true);assert.equal(posts,2);assert.equal(confirms,1);c.dispose();
+  }});c.setConsultDraft({situation:'x',explicit:true,lenses:explicit});assert.equal(await c.startConsult(true),true);assert.equal(posts,2);assert.equal(confirms,1);c.dispose();
 });
 
 test('v040 E1 E2 E4 E6 E15 E20 opening sheet counts Unicode, validates options and explicit rows, and keeps snapshot authors',async()=>{

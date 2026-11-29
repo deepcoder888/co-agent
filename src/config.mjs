@@ -61,8 +61,10 @@ export function configDefaults(dataDir, home) {
     builtinClaudeAgents: ['general-purpose', 'Explore', 'Plan', 'statusline-setup', 'claude-code-guide', 'claude'],
     recommend: { claude: { model: 'sonnet', effort: '未声明' }, codex: { model: null, effort: null }, timeoutMs: 180000 },
     concept: { timeoutMs: 2400000, thinkDir: null, autoDaily: false },
-    seminar: { timeoutMs: 2700000, thinkDir: null },
-    consult: { timeoutMs: 2700000 },
+    seminar: { timeoutMs: 2700000, synthesisTimeoutMs: 600000, thinkDir: null },
+    consult: { timeoutMs: 2700000, synthesisTimeoutMs: 600000 },
+    rooms: { candidateCount: 12 },
+    clarify: { timeoutMs: 120000 },
     council: { timeoutMs: 2700000 },
     conceptMap: { timeoutMs: 600000 },
     // v0.49: the backup ZIP goes outside the data dir; codeDir is a repository bundled into it, if any.
@@ -85,7 +87,7 @@ export function resolveConfig(overrides, { dataDir, home = os.homedir() }) {
   if (!plainObject(overrides)) throw new Error('config.json 必须为对象');
   const defaults = configDefaults(dataDir, home);
   const config = { ...defaults, ...overrides, dataDir, home };
-  for (const key of ['concept', 'seminar', 'consult', 'council', 'conceptMap', 'backup']) {
+  for (const key of ['concept', 'seminar', 'consult', 'council', 'conceptMap', 'backup', 'rooms', 'clarify']) {
     if (Object.hasOwn(overrides, key) && !plainObject(overrides[key])) throw new Error(`config.json ${key} 必须为对象`);
     config[key] = { ...defaults[key], ...overrides[key] };
   }
@@ -95,6 +97,9 @@ export function resolveConfig(overrides, { dataDir, home = os.homedir() }) {
       (config.concept.thinkDir !== null && !absolute(config.concept.thinkDir)) || typeof config.concept.autoDaily !== 'boolean') throw new Error('config.json concept 参数无效');
   if (!Number.isInteger(config.seminar.timeoutMs) || config.seminar.timeoutMs <= 0 || config.seminar.timeoutMs > 2147483647 ||
       (config.seminar.thinkDir !== null && !absolute(config.seminar.thinkDir))) throw new Error('config.json seminar 参数无效');
+  for (const section of ['seminar', 'consult']) if (!Number.isInteger(config[section].synthesisTimeoutMs) || config[section].synthesisTimeoutMs <= 0 || config[section].synthesisTimeoutMs > 2147483647) throw new Error('config.json ' + section + ' synthesisTimeoutMs 无效');
+  if (!Number.isInteger(config.clarify.timeoutMs) || config.clarify.timeoutMs <= 0 || config.clarify.timeoutMs > 2147483647) throw new Error('config.json clarify 参数无效');
+  if (!Number.isInteger(config.rooms.candidateCount) || config.rooms.candidateCount < 3 || config.rooms.candidateCount > 40) throw new Error('config.json candidateCount 参数无效');
   for (const section of [config.concept, config.seminar]) if (section.thinkDir) section.thinkDir = path.resolve(section.thinkDir);
   if (!Number.isInteger(config.conceptMap.timeoutMs) || config.conceptMap.timeoutMs <= 0 || config.conceptMap.timeoutMs > 2147483647) throw new Error('config.json conceptMap 参数无效');
   if (!absolute(config.backup.dir)) throw new Error('config.json backup.dir 必须为绝对路径');

@@ -1,3 +1,4 @@
+import { twoPhase, discussionOutput, processOutput } from './fixtures/room-quality.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -20,7 +21,7 @@ function output(names = ['ONE','TWO','THREE']) {
   return { selected: names.map(agent => ({ agent, reason: `${agent}直接论述` })),
     perAgent: names.map(agent => ({ agent, analysis: `BOOK：${quote}。\r\nINFERENCE：${agent}原文\n覆盖程度：直接`, coverage: '直接' })),
     commonAnswer: { summary: '共同结论', points: [{ text: '全体支持', support: names.map(cite), strength: '全员一致' }, { text: '多数支持', support: names.slice(0, Math.floor(names.length / 2) + 1).map(cite), strength: '多数同意' }] },
-    divergences: [{ topic: '分歧', positions: names.slice(0, 2).map(agent => ({ agent, view: '立场和理由', quote })) }],
+    divergences: [{ topic: '分歧', kind: '侧重', positions: names.slice(0, 2).map(agent => ({ agent, view: '立场和理由', quote })) }],
     actions: [1,2,3].map(n => ({ text: `建议${n}`, basis: [cite(names[0])] })),
     unique: names.map(agent => ({ agent, insight: `${agent}独有的见解`, quote })), terms: [term] };
 }
@@ -30,7 +31,7 @@ async function setup(t, options = {}, list = agents) {
   let engine; t.after(() => engine?.close());
   const ctx = await fixture(t); ctx.config.seminar = { timeoutMs: 1000, thinkDir: path.join(ctx.root, '研讨') };
   const { createSeminars } = await import('../src/seminars/index.mjs');
-  engine = createSeminars(ctx.config, () => ({ agents: list }), { now: () => new Date(at), runner: async () => output(), verifier: async () => ({ state: 'unconfirmed' }), ...options });
+  engine = createSeminars(ctx.config, () => ({ agents: list }), twoPhase({ now: () => new Date(at), runner: async () => output(), verifier: async () => ({ state: 'unconfirmed' }), ...options }));
   await engine.recover(); return { ...ctx, engine };
 }
 function fakeOutput(value, calls = [], { hang = false, malformed = false, code = 0 } = {}) {
@@ -40,7 +41,7 @@ function fakeOutput(value, calls = [], { hang = false, malformed = false, code =
     child.stdin.on('data', chunk => { call.prompt += chunk; });
     child.stdin.on('finish', async () => {
       if (hang) return;
-      await fs.writeFile(args[args.indexOf('-o') + 1], malformed ? '{' : JSON.stringify(value)); child.emit('close', code, null);
+      await fs.writeFile(args[args.indexOf('-o') + 1], malformed ? '{' : JSON.stringify(processOutput(value, call.prompt))); child.emit('close', code, null);
     }); return child;
   };
 }
@@ -55,7 +56,7 @@ test('v011 seminar prompt uses exact contract paragraphs, catalog summaries, and
     .replace(/<自动时：([^>]+)><指定时：[^>]+>/, '$1').replace('<input>', r.input)
     .replace('<每行一项：codexName｜《书名》｜作者｜分类｜一句话简介（取 summary，最多 80 字）>',
       agents.slice(0, 3).map(a => `${a.name}｜${a.book.title}｜${a.book.author}｜学习｜简介`).join('\n'));
-  assert.ok(prompt.startsWith(expected)); assert.match(prompt, /terms/); assert.match(prompt, /只译.*词|只翻译.*词/);
+  assert.equal(prompt, expected); assert.doesNotMatch(prompt, /核心概念 terms/);
   const explicit = seminarPrompt({ ...r, mode: 'explicit', requestedAgents: ['one','two','three'] });
   assert.match(explicit, /参加者已经确定，按下面的名单进行，不得增删/); assert.match(explicit, /ONE、TWO、THREE/);
   assert.doesNotMatch(explicit, /从下面的书籍 Agent 目录中选出/);
@@ -65,7 +66,7 @@ test('v011 seminar prompt uses exact contract paragraphs, catalog summaries, and
 
 test('v011 schema and validator recount strength, reject minority/duplicates/foreign references, preserve exact analyses', async () => {
   const { seminarSchema, validateSeminar } = await import('../src/seminars/runner.mjs');
-  assert.equal(seminarSchema.additionalProperties, false); assert.ok(seminarSchema.required.includes('terms'));
+  assert.equal(seminarSchema.additionalProperties, false); assert.deepEqual(seminarSchema.required, ['selected', 'perAgent']);
   const r = record(), raw = output(); raw.commonAnswer.points[0].strength = '多数同意'; raw.commonAnswer.points[1].strength = '全员一致';
   const corrected = validateSeminar(raw, r);
   assert.equal(corrected.strengthCorrected, true);
@@ -144,7 +145,7 @@ test('v011 concurrent start lock, restart recovery and failed tree kill count to
   const dead = { ...(await engine.get(accepted.find(v => v.status === 'fulfilled').value.seminarId)), seminarId: randomUUID(), status: 'running', pid: 555 };
   await put(path.join(config.dataDir,'seminars',dead.seminarId+'.json'), JSON.stringify(dead));
   await engine.recover(); assert.equal((await engine.list()).active, 1, 'a live process keeps its seminar counted');
-  alive = false; await engine.recover(); assert.equal((await engine.get(dead.seminarId)).error, '进程中断');
+  alive = false; await engine.recover(); assert.equal((await engine.get(dead.seminarId)).error, '综合失败：进程中断');
   const failed = await setup(t, { isAlive: () => true, runner: async () => { throw Object.assign(Error('kill failed'), { processMayBeAlive: true, pid: 123 }); } });
   const started = await failed.engine.start({ input: 'x' }); await failed.engine.idle();
   assert.equal((await failed.engine.get(started.seminarId)).status, 'running');
@@ -200,7 +201,7 @@ test('v0.53.13 THINK output of a record saved before 原文回查 is unchanged',
 test('v011 process uses existing argv/env scrubbing, files and stdin; timeout/abort await process-tree kill', async t => {
   const { runSeminarProcess } = await import('../src/seminars/runner.mjs');
   const { config } = await fixture(t); config.seminar = { timeoutMs: 1000 }; const calls = [], r = record();
-  assert.deepEqual(await runSeminarProcess(r, config, { spawnImpl: fakeOutput(output(), calls), env: { CLAUDECODE: 'secret', ELECTRON_RUN_AS_NODE: '1', PATH: 'keep' } }), output());
+  assert.deepEqual(await runSeminarProcess(r, config, { spawnImpl: fakeOutput(output(), calls), env: { CLAUDECODE: 'secret', ELECTRON_RUN_AS_NODE: '1', PATH: 'keep' } }), discussionOutput(output()));
   const call = calls[0]; assert.equal(call.options.shell, false); assert.equal(call.options.windowsHide, true); assert.equal(call.options.env.CLAUDECODE, undefined);
   assert.equal(call.args.at(-1), '-'); assert.ok(!call.args.join('').includes(r.input)); assert.ok(call.prompt.includes(r.input));
   assert.equal(await fs.readFile(path.join(config.dataDir,'seminars/work',r.seminarId,'prompt.txt'),'utf8'), call.prompt);
@@ -259,7 +260,8 @@ test('v011 seminar verification reuses perspective rules with seminar marker, cu
   await main('cli', at, [], 'cli'); const good = await main('main', new Date(Date.parse(at)-300000).toISOString(), tools);
   for (const name of ['ONE','TWO','THREE']) await jsonl(path.join(config.codexSessionsDir,`rollout-${name}.jsonl`), [{ type: 'session_meta', payload: { id: name, timestamp: at, source: { subagent: { thread_spawn: { parent_thread_id: 'main', agent_role: name, depth: 1 } } } } }]);
   const reads = []; assert.equal((await verifySeminar(r, config, { io: { ...fs, readFile: (...args) => { reads.push(args[0]); return fs.readFile(...args); } } })).state, 'ok');
-  assert.deepEqual(reads, [good]);
+  assert.deepEqual(new Set(reads), new Set([good, ...['ONE','TWO','THREE'].map(name => path.join(config.codexSessionsDir, 'rollout-' + name + '.jsonl'))]));
+  assert.equal(reads.length, 4, 'one shared evidence scan');
   await main('main', at, [tools[0], ['wait_agent'], ...tools.slice(1,3)]);
   assert.equal((await verifySeminar(r, config)).state, 'violation');
   await main('main', at, tools);
@@ -271,7 +273,7 @@ test('v011 seminar verification reuses perspective rules with seminar marker, cu
 test('v011 config seminar defaults, nested merge, validation and protected directories', async t => {
   const { root } = await fixture(t), dir = path.join(root,'conf'), configFile = path.join(dir,'config.json');
   const read = () => loadConfig({ env: { CO_AGENT_DATA_DIR: dir }, home: root });
-  assert.deepEqual((await read()).seminar, { timeoutMs:2700000, thinkDir:null }, 'v0.50: no copy folder unless configured');
+  assert.deepEqual((await read()).seminar, { timeoutMs:2700000, synthesisTimeoutMs:600000, thinkDir:null }, 'v0.50: no copy folder unless configured');
   await put(configFile, JSON.stringify({ seminar: { timeoutMs: 200 } })); assert.equal((await read()).seminar.timeoutMs,200);
   for (const seminar of [null,[],{timeoutMs:0},{timeoutMs:1.5},{timeoutMs:2147483648},{thinkDir:'relative'},{thinkDir:path.resolve('src')}]) {
     await put(configFile, JSON.stringify({ seminar })); await assert.rejects(read(), /seminar|只读|仓库/);
@@ -281,7 +283,7 @@ test('v011 config seminar defaults, nested merge, validation and protected direc
 test('v011 real HTTP seminar routes are token/Origin protected and expose 202,409,list,detail', async t => {
   let app; t.after(()=>app?.close());
   const { root, config } = await fixture(t); config.seminar.thinkDir = path.join(root,'研讨'); const releases=[];
-  app = await createApp(config, { conceptAutoDaily:false, registryBuilder:async()=>({agents}), seminarOptions:{ runner:()=>new Promise(resolve=>{ releases.push(resolve); }), verifier:async()=>({state:'unconfirmed'}) } });
+  app = await createApp(config, { conceptAutoDaily:false, registryBuilder:async()=>({agents}), seminarOptions:twoPhase({ runner:()=>new Promise(resolve=>{ releases.push(resolve); }), verifier:async()=>({state:'unconfirmed'}) }) });
   await app.listen(); const base=`http://127.0.0.1:${app.server.address().port}`;
   const post=(body,headers={})=>fetch(base+'/api/seminars',{method:'POST',headers:{'Content-Type':'application/json','X-Co-Agent-Token':app.token,...headers},body:JSON.stringify(body)});
   assert.equal((await post({input:'x'},{'X-Co-Agent-Token':''})).status,403); assert.equal((await post({input:'x'},{Origin:'https://evil.test'})).status,403);

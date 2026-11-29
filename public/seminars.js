@@ -1,3 +1,4 @@
+import { roomClarifier } from './room-clarify.js';
 import { confirmMembers } from './calls.js';
 import { conceptStatus, roomReady } from './display.js';
 
@@ -16,8 +17,8 @@ export function seminarParticipants(record, registry) {
 export function seminarStatus(record, now = Date.now()) {
   const status = conceptStatus(record, now);
   if (!active(record)) return status;
-  const stage = record.stage || record.progress?.stage;
-  const labels = { selecting: '选人中', analyzing: '分析中', synthesizing: '综合中', 选人中: '选人中', 分析中: '分析中', 综合中: '综合中' };
+  const stage = record.phase || record.stage || record.progress?.stage;
+  const labels = { discussing: '讨论中', selecting: '选人中', analyzing: '分析中', synthesizing: '综合中', 选人中: '选人中', 分析中: '分析中', 综合中: '综合中' };
   return `${status} · ${labels[stage] || '阶段未确认'}`;
 }
 
@@ -31,6 +32,7 @@ export function createSeminars({ api, getRegistry, confirm, permissionText, onSt
     ready: (getRegistry()?.agents || []).filter(roomReady).length,
     terms: state.selected?.result?.terms ?? state.selected?.terms ?? [] });
   const emit = () => { if (!disposed) onState(snapshot()); };
+  const clarification = roomClarifier('seminar', api, emit); state.clarify = clarification.state;
   const running = () => !!state.running || state.items.some(active) || active(state.selected) || watched.size > 0;
   // v0.48: up to `parallel` 圆桌 at once (the server sends the limit).
   const full = () => state.active >= state.parallel;
@@ -62,7 +64,7 @@ export function createSeminars({ api, getRegistry, confirm, permissionText, onSt
     if (disposed) return;
     clearTimer(timer); const version = ++listVersion, selection = detailVersion;
     try {
-      const value = await api('/api/seminars?limit=30');
+      const [, value] = await Promise.all([clarification.load(), api('/api/seminars?limit=30')]);
       if (disposed || version !== listVersion) return;
       if (!Array.isArray(value.items)) throw new Error('研讨列表响应无效');
       state.items = value.items; state.running = value.running ?? null; state.error = '';
@@ -96,7 +98,7 @@ export function createSeminars({ api, getRegistry, confirm, permissionText, onSt
     if (!ids.length || ids.some(id => !id)) throw new Error('参加者身份未载明，无法预填');
     return ids;
   }
-  async function submit(input, parentId, ids) {
+  async function submit(input, parentId, ids, clarifications = []) {
     if (disposed || state.busy) return false;
     if (full()) { state.error = `最多同时进行 ${state.parallel} 场圆桌，请等其中一场结束`; emit(); return false; }
     state.busy = true; state.error = ''; emit();
@@ -105,20 +107,20 @@ export function createSeminars({ api, getRegistry, confirm, permissionText, onSt
       if (parentId) {
         const record = await obtain(parentId); if (disposed || !record) return false;
         if (active(record)) throw new Error('该研讨尚未完成');
-        input = record.input;
+        input = record.input; clarifications = record.clarifications || [];
         const selected = members(ids);
         flags = await confirmMembers(selected, 'codex', { confirm: text => disposed ? false : confirm(text), permissionText });
         if (!flags || disposed) return false;
         if (JSON.stringify(selected) !== JSON.stringify(members(ids))) throw new Error('Agent 信息已变化，请重新选择并确认');
       }
       validateInput(input);
-      const value = await api('/api/seminars', { input, ...(parentId ? { agentIds: ids, parentId, ...flags } : {}) });
+      const value = await api('/api/seminars', { input, clarifications, ...(parentId ? { agentIds: ids, parentId, ...flags } : {}) });
       if (disposed) return false;
       if (typeof value?.seminarId !== 'string' || !value.seminarId) throw new Error('研讨提交响应无效');
       listVersion++; detailVersion++; selectedId = value.seminarId;
       state.selected = null;
       state.running = { seminarId: selectedId, status: 'queued', createdAt: new Date().toISOString() }; state.active++;
-      remember(state.running); onOpen(); await refresh(); return true;
+      remember(state.running); clarification.reset(); onOpen(); await refresh(); return true;
     } catch (problem) {
       if (!disposed) {
         if (problem.status === 409) {
@@ -151,9 +153,24 @@ export function createSeminars({ api, getRegistry, confirm, permissionText, onSt
     } catch (problem) { if (!disposed) { state.error = problem.message; emit(); } return false; }
   }
   return { snapshot, refresh, selectSeminar, openSeminarAddPicker, continueSeminarInJoint,
-    startSeminar: input => submit(input),
+    async startSeminar(input, bypass = false, skip = false) {
+      if (disposed || state.busy || state.clarify.loading) return false;
+      try { validateInput(input); } catch (error) { state.error = error.message; emit(); return false; }
+      if (!bypass && state.clarify.enabled && !await clarification.check(input)) return false;
+      if (disposed) return false;
+      return submit(input, null, null, clarification.answers(skip));
+    },
+    setClarify: value => clarification.setEnabled(value),
+    setClarificationAnswer: (i, value) => clarification.answer(i, value),
+    async resynthesize(id) {
+      if (disposed || state.busy) return false;
+      state.busy = true; state.error = ''; emit();
+      try { await api('/api/seminars/' + encodeURIComponent(id) + '/resynthesize', {}); selectedId = id; await refresh(); return true; }
+      catch (error) { state.error = error.message; return false; }
+      finally { state.busy = false; emit(); schedule(); }
+    },
     rerunSeminar: (id, ids) => submit(null, id, Array.isArray(ids) ? [...ids] : ids),
-    setInput(input) { if (!disposed && !state.busy) { state.input = String(input); emit(); } },
+    setInput(input) { if (!disposed && !state.busy) { state.input = String(input); clarification.reset(); emit(); } },
     async openSeminars() { if (!disposed) { onOpen(); await refresh(); } },
-    dispose() { disposed = true; listVersion++; detailVersion++; clearTimer(timer); watched.clear(); } };
+    dispose() { disposed = true; clarification.reset(); listVersion++; detailVersion++; clearTimer(timer); watched.clear(); } };
 }

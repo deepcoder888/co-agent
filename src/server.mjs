@@ -1,3 +1,4 @@
+import { clarifyRoom } from './rooms/clarify.mjs';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
@@ -17,7 +18,7 @@ import { createWorkflows } from './recommend/workflows.mjs';
 import { createSessions } from './launch/history.mjs';
 import { createResume } from './launch/resume.mjs';
 import { createLogger } from './log.mjs';
-import { readSettings, writeSettings, validUi, validBookText, uiOptions, BOOK_TEXT, READER_PREFS, validReaderPrefs, DEPTH_OPTIONS, validDepth } from './settings.mjs';
+import { readSettings, writeSettings, validUi, validBookText, uiOptions, BOOK_TEXT, READER_PREFS, validReaderPrefs, DEPTH_OPTIONS, validDepth, validClarify } from './settings.mjs';
 import { readPins, writePins, validPins } from './pins.mjs';
 import { createConcepts } from './concepts/index.mjs';
 import { openAgent, createOpener } from './open.mjs';
@@ -60,7 +61,7 @@ async function readBody(req, maximum = 32768) {
 
 export async function createApp(config, { spawnImpl, opener, recommendSpawnImpl, recommendRunner, jointVerifier, isAlive, queryIdentity, listeningServer, registryBuilder = buildRegistry, verifier = verifyLaunch, statsFactory = createStats,
   conceptsFactory = createConcepts, conceptOptions = {}, conceptAutoDaily = config.concept?.autoDaily === true, conceptTimers = { setInterval, clearInterval },
-  seminarsFactory = createSeminars, seminarOptions = {}, consultOptions = {}, councilOptions = {}, chatOptions = {}, conceptMapOptions = {}, closeOptions = {}, candidateOptions = {}, reportOptions = {}, bookOptions = {}, backupOptions = {}, basicConfigOptions = {}, statsRefreshMs = 600000 } = {}) {
+  seminarsFactory = createSeminars, seminarOptions = {}, clarifyOptions = {}, consultOptions = {}, councilOptions = {}, chatOptions = {}, conceptMapOptions = {}, closeOptions = {}, candidateOptions = {}, reportOptions = {}, bookOptions = {}, backupOptions = {}, basicConfigOptions = {}, statsRefreshMs = 600000 } = {}) {
   config.taskContracts = await loadTaskContracts(taskContractsFile(config));
   const token = randomBytes(32).toString('hex'), startedAt = new Date().toISOString(), log = createLogger(config.dataDir);
   // v0.50: the default launch folder lives in the data dir and is created on first use; a configured one must already exist.
@@ -183,6 +184,11 @@ export async function createApp(config, { spawnImpl, opener, recommendSpawnImpl,
       if (req.method === 'GET' && pathname === '/api/seminars') {
         const query = new URL(req.url, 'http://localhost').searchParams;
         send(res, 200, await seminars.list(query.has('limit') ? Number(query.get('limit')) : 30)); return;
+      }
+      if (req.method === 'POST' && pathname === '/api/rooms/clarify') { send(res, 200, await clarifyRoom(await readBody(req), config, clarifyOptions)); return; }
+      if (req.method === 'POST' && /^\/api\/(seminars|consults)\/[^/]+\/resynthesize$/.test(pathname)) {
+        const [, , room, id] = pathname.split('/');
+        send(res, 202, await (room === 'seminars' ? seminars : consults).resynthesize(id)); return;
       }
       if (req.method === 'POST' && pathname === '/api/seminars') { send(res, 202, await seminars.start(await readBody(req))); return; }
       if (req.method === 'GET' && pathname === '/api/consults') {
@@ -344,13 +350,14 @@ export async function createApp(config, { spawnImpl, opener, recommendSpawnImpl,
         const body = await readBody(req);
         // Each field may come alone: the layout picker sends ui, the text-size slider bookText, the readers' 排版 panel reader
         // (v0.53.14; its fields may come alone too and are merged into the saved ones).
-        if (!body || Array.isArray(body) || (body.ui === undefined && body.bookText === undefined && body.reader === undefined && body.depth === undefined)) { send(res, 400, { error: '设置无效' }); return; }
+        if (!body || Array.isArray(body) || (body.ui === undefined && body.bookText === undefined && body.reader === undefined && body.depth === undefined && body.clarify === undefined)) { send(res, 400, { error: '设置无效' }); return; }
         if (body.ui !== undefined && !validUi(body.ui)) { send(res, 400, { error: '界面风格无效' }); return; }
         if (body.bookText !== undefined && !validBookText(body.bookText)) { send(res, 400, { error: '书本描述字号无效' }); return; }
         if (body.reader !== undefined && !validReaderPrefs(body.reader, { partial: true })) { send(res, 400, { error: '阅读排版设置无效' }); return; }
         if (body.depth !== undefined && !validDepth(body.depth)) { send(res, 400, { error: '微立体设置无效' }); return; }
+        if (body.clarify !== undefined && !validClarify(body.clarify, { partial: true })) { send(res, 400, { error: '澄清设置无效' }); return; }
         const work = settingsWork.then(async () => {
-          settings = await writeSettings(config.dataDir, body.ui ?? settings.ui, body.bookText ?? settings.bookText, { ...settings.reader, ...body.reader }, body.depth ?? settings.depth);
+          settings = await writeSettings(config.dataDir, body.ui ?? settings.ui, body.bookText ?? settings.bookText, { ...settings.reader, ...body.reader }, body.depth ?? settings.depth, { ...settings.clarify, ...body.clarify });
           return settingsResponse();
         });
         settingsWork = work.catch(() => {});

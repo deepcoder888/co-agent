@@ -1,8 +1,10 @@
+import { twoPhase } from './fixtures/room-quality.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fixture } from './fixtures/helpers.mjs';
 import { appDocument } from './fixtures/app.mjs';
-import { createConsults } from '../src/consults/index.mjs';
+import { createConsults as engineConsults } from '../src/consults/index.mjs';
+const createConsults = (config, registry, options) => engineConsults(config, registry, twoPhase(options));
 import { consultPrompt, consultSchema, validateConsult } from '../src/consults/runner.mjs';
 import { conceptArgs } from '../src/concepts/runner.mjs';
 import { mountApp } from '../public/app.js';
@@ -17,7 +19,7 @@ const output = n => ({ situation: { summary: 's', decision: 'd' }, options: [{ i
   lenses: ids.slice(0, n).map((id, i) => ({ lens: lensIds[i], agent: `cx-${id}`, reason: 'r' })),
   perLens: ids.slice(0, n).map((id, i) => ({ lens: lensIds[i], agent: `cx-${id}`, analysis: 'a', optionNotes: [{ option: 'A', assessment: '中性', note: 'n' }, { option: 'B', assessment: '有利', note: 'n' }] })),
   memo: { recommendation: { option: 'B', confidence: '中', rationale: 'r', basis: ids.slice(0, n).map(id => `cx-${id}`) }, risks: [{ text: 'r', basis: ['cx-walvo'] }],
-    tensions: [], nextSteps: [1, 2, 3].map(() => ({ text: 'n', basis: ['cx-walvo'] })), missingInfo: [] } });
+    tensions: [{ topic: '条件', kind: '方法', positions: ids.slice(0, 2).map(id => ({ agent: 'cx-' + id, view: '观点' })) }], nextSteps: [1, 2, 3].map(() => ({ text: 'n', basis: ['cx-walvo'] })), missingInfo: [] } });
 
 test('v048 会诊 engine: 自动选择 takes exactly 3, 5 or 7 books, the host is told the number, and the memo must match it', async t => {
   // After hooks run in registration order: close both engines before the fixture folder is removed.
@@ -51,6 +53,7 @@ async function mounted(t, { seminarActive = 0, seminars = [] } = {}) {
   const front = await mountApp(doc, async (url, opts = {}) => {
     const body = opts.body ? JSON.parse(opts.body) : undefined; requests.push({ url, body }); let value = { items: [], unavailable: [] };
     if (url === '/api/registry') value = registry; else if (url === '/api/stats') value = { perAgent: {}, sources: [], limitedReasons: [] };
+    else if (url === '/api/rooms/clarify') value = { enough: true, questions: [] };
     else if (url === '/api/settings') value = { ui: 'threepane', recommend: {} };
     else if (url === '/api/consults' && body) value = { consultId: 'k1' };
     else if (url === '/api/consults?limit=30') value = { items: [consult], running: null, active: 0, parallel: 3 };
@@ -76,7 +79,7 @@ test('v048 会诊 page: 3 / 5 / 7 本 follow 自动选择, picking one returns t
   await chip(5).fire('click'); assert.deepEqual(pressed(), [5]); assert.equal(doc.getElementById('room-consults-auto').getAttribute('aria-pressed'), 'true');
   const situation = doc.getElementById('room-consults-situation'); situation.value = '要不要读研'; await situation.fire('input');
   await doc.getElementById('room-consults-start').fire('click');
-  assert.deepEqual(requests.find(r => r.url === '/api/consults' && r.body).body, { situation: '要不要读研', options: [], count: 5 });
+  assert.deepEqual(requests.find(r => r.url === '/api/consults' && r.body).body, { situation: '要不要读研', options: [], count: 5, clarifications: [] });
 });
 
 test('v048 会诊 page: 会诊记录 in the toolbar lists every consult and opens one, also from a fresh sheet', async t => {

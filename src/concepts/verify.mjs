@@ -62,7 +62,7 @@ async function evidence(record, config, perspectives, io, markerPrefix) {
     if (!content.includes(id)) continue;
     const rows = content.split(/\r?\n/).filter(s => s.trim()).map(s => JSON.parse(s.replace(/^\uFEFF/, '')));
     const start = rows.findIndex(r => r.type === 'response_item' && r.payload?.type === 'message' && r.payload.role === 'user' && textOf(r.payload.content).includes(marker));
-    if (start >= 0) matches.push({ ...item, rows: rows.slice(start) });
+    if (start >= 0 && (!record.attemptId || rows.slice(start).some(r => r.payload?.role === 'user' && textOf(r.payload.content).includes(record.attemptId)))) matches.push({ ...item, rows: rows.slice(start) });
   }
   if (matches.length > 1) throw new Error('多个主会话匹配概念标记，存在歧义');
   if (!matches.length) return null;
@@ -82,6 +82,23 @@ async function evidence(record, config, perspectives, io, markerPrefix) {
     if (!['spawn_agent', 'wait_agent'].includes(name)) return [];
     return [{ name, args: typeof p.arguments === 'string' ? JSON.parse(p.arguments) : p.arguments, file: main.file, row: i }];
   });
+  if (perspectives) for (const child of linked) {
+    const rows = (await io.readFile(child.file, 'utf8')).split(/\r?\n/).filter(s => s.trim()).map(s => JSON.parse(s.replace(/^\uFEFF/, '')));
+    // One answer per completed turn (2026-11-29 live consult: the host asked a book to redo its answer, and the second
+    // turn only refused, so the last turn alone is not the answer).
+    const turns = []; let final = null;
+    for (const row of rows) {
+      const p = row.payload;
+      if (row.type === 'event_msg' && p?.type === 'turn_aborted') final = null;
+      if (row.type === 'response_item' && p?.role === 'assistant' && p.phase === 'final_answer') final = textOf(p.content) || null;
+      if (row.type === 'event_msg' && p?.type === 'task_complete') {
+        const text = typeof p.last_agent_message === 'string' && p.last_agent_message.trim() ? p.last_agent_message : final;
+        if (text) turns.push(text); final = null;
+      }
+    }
+    if (final) turns.push(final);
+    child.answers = turns; child.answer = turns.at(-1) ?? null;
+  }
   return { main, linked, tools };
 }
 
@@ -101,12 +118,16 @@ export async function verifyConcept(record, config, { io = fs } = {}) {
   return result;
 }
 
-export async function verifyPerspectives(record, config, { io = fs, markerPrefix = '概念多视角' } = {}) {
-  const result = { state: 'unconfirmed', parallel: { state: 'pending', evidence: [] }, violations: [] };
+export async function childAnswers(record, config, { io = fs, markerPrefix = record.markerPrefix || '概念多视角' } = {}) {
+  const result = { state: 'unconfirmed', session: null, answers: new Map(record.agents.map(a => [a.codexName, null])), parallel: { state: 'pending', evidence: [] }, violations: [] };
   try {
     const found = await evidence(record, config, true, io, markerPrefix); if (!found) return result;
     const { main, linked, tools } = found, allowed = record.agents.map(a => a.codexName);
     result.session = { id: main.meta.id, file: main.file };
+    for (const name of allowed) {
+      const children = linked.filter(c => c.spawn.agent_role === name), child = children[0];
+      if (children.length === 1 && child.spawn.depth === 1 && child.spawn.parent_thread_id === main.meta.id && child.answer !== null) result.answers.set(name, { text: child.answer, texts: child.answers, file: child.file });
+    }
     for (const c of linked) if (!allowed.includes(c.spawn.agent_role) || c.spawn.depth !== 1 || c.spawn.parent_thread_id !== main.meta.id) result.violations.push({ role: c.spawn.agent_role, depth: c.spawn.depth, file: c.file, reason: '白名单或层级不符' });
     const spawns = tools.filter(t => t.name === 'spawn_agent');
     for (const t of spawns) if (!allowed.includes(t.args?.agent_type)) result.violations.push({ role: t.args?.agent_type, file: t.file, reason: '名单外派生' });
@@ -121,5 +142,22 @@ export async function verifyPerspectives(record, config, { io = fs, markerPrefix
     const complete = allowed.every(name => linked.some(c => c.spawn.agent_role === name));
     result.state = result.violations.length ? 'violation' : complete && result.parallel.state === 'ok' ? 'ok' : 'unconfirmed';
   } catch (error) { result.error = `${error.code || 'ERROR'}: ${error.message}`; }
+  return result;
+}
+
+export async function verifyPerspectives(record, config, options = {}) {
+  const { answers, ...result } = await childAnswers(record, config, options);
+  return result;
+}
+
+export async function verifySynthesis(record, config, { io = fs } = {}) {
+  const result = { violations: [] };
+  try {
+    const found = await evidence(record, config, true, io, record.markerPrefix);
+    if (found) {
+      result.session = { id: found.main.meta.id, file: found.main.file };
+      if (found.tools.some(t => t.name === 'spawn_agent') || found.linked.some(c => c.spawn.parent_thread_id === found.main.meta.id)) result.violations.push({ reason: '综合调用派生了 Agent' });
+    }
+  } catch (error) { result.error = error.message; }
   return result;
 }

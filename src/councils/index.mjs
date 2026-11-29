@@ -1,3 +1,4 @@
+import { restoreTranscripts } from '../rooms/transcript.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -92,6 +93,8 @@ export function createCouncils(config, getRegistry, { now = () => new Date(), ru
       let verify;
       try { verify = await verifier({ ...s, result }, config); }
       catch (error) { verify = { state: 'unconfirmed', parallel: { state: 'pending' }, violations: [], error: error.message }; }
+      result.perMember = restoreTranscripts(result.perMember, verify.answers, { coverage: false });
+      delete verify.answers;
       await exclusive(async () => {
         if (controller.signal.aborted) throw new Error('进程中断');
         const finishedAt = stamp();

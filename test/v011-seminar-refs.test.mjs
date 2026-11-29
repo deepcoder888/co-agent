@@ -20,7 +20,7 @@ const value = () => ({
     { text: '要点一', support: ['Corvo', 'Dirvo', 'Xiaomo'].map(cite), strength: '全员一致' },
     { text: '要点二', support: ['Dirvo', 'Xiaomo（第13章）'].map(cite), strength: '全员一致' },
   ] },
-  divergences: [{ topic: '分歧', positions: [{ agent: 'Corvo', view: '甲', quote: quote.Corvo }, { agent: 'Dirvo：第9章', view: '乙', quote: quote.Dirvo }] }],
+  divergences: [{ topic: '分歧', kind: '侧重', positions: [{ agent: 'Corvo', view: '甲', quote: quote.Corvo }, { agent: 'Dirvo：第9章', view: '乙', quote: quote.Dirvo }] }],
   actions: [
     { text: '行动一', basis: ['Corvo：第二部第1章《认识习惯》', 'Dirvo：第9章“Design for Habits”'].map(cite) },
     { text: '行动二', basis: ['Xiaomo'].map(cite) },

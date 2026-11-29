@@ -12,7 +12,7 @@ import { jointArgs } from '../src/joint/spec.mjs';
 import { conceptArgs } from '../src/concepts/runner.mjs';
 import { recommendationArgs } from '../src/recommend/runner.mjs';
 import { consultPrompt } from '../src/consults/runner.mjs';
-import { seminarPrompt } from '../src/seminars/runner.mjs';
+import { seminarPrompt, seminarSynthesisPrompt } from '../src/seminars/runner.mjs';
 import { createConcepts } from '../src/concepts/index.mjs';
 import { createBackup } from '../src/backup.mjs';
 import { zipIndex, readEntry } from '../src/books/epub.mjs';
@@ -93,8 +93,8 @@ test('v050 prompts name the configured user', () => {
   for (const text of ['与用户处境最相关', '「用户正面临下面的处境', '如果用户没有给出选项', '。用户给出了选项时']) assert.ok(plain.includes(text), text);
   for (const text of ['与 Alex 处境最相关', '「Alex 正面临下面的处境', '如果 Alex 没有给出选项', '。Alex 给出了选项时']) assert.ok(named.includes(text), text);
   assert.doesNotMatch(plain, /Alex/);
-  const seminar = { seminarId: 'S', mode: 'auto', catalog: [], input: '问题' };
-  assert.match(seminarPrompt(seminar), /对用户的行动建议/); assert.match(seminarPrompt(seminar, 'Alex'), /对 Alex 的行动建议/);
+  const seminar = { seminarId: 'S', mode: 'auto', catalog: [], input: '问题', discussion: { perAgent: [] } };
+  assert.match(seminarSynthesisPrompt(seminar), /对用户的行动建议/); assert.match(seminarSynthesisPrompt(seminar, 'Alex'), /对 Alex 的行动建议/);
   assert.doesNotMatch(seminarPrompt(seminar), /Alex/);
 });
 
